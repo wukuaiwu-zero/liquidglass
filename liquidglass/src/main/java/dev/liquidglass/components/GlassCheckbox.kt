@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
@@ -84,6 +85,8 @@ class GlassCheckbox @JvmOverloads constructor(
         textSize = context.glassSp(14.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     }
+    private val depthPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val boxRect = RectF()
 
     private var capBmp: Bitmap? = null
@@ -122,6 +125,9 @@ class GlassCheckbox @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        removeCallbacks(tick)
+        pressed = false
+        pressSpring.snap(0f)
         capBmp = null
         capCanvas = null
         capShader = null
@@ -147,7 +153,7 @@ class GlassCheckbox @JvmOverloads constructor(
             val m1 = checkSpring.step(if (checked) 1f else 0f, fillParams, dt, rm)
             val m2 = pressSpring.step(if (pressed) 1f else 0f, GlassSprings.PRESS, dt, rm)
             invalidate()
-            if (m1 || m2 || pressed) postOnAnimation(this) else {
+            if (m1 || m2) postOnAnimation(this) else {
                 animating = false
                 lastFrameNs = 0L
             }
@@ -185,17 +191,36 @@ class GlassCheckbox @JvmOverloads constructor(
         setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val cy = h * 0.5f
+        // Cache the top inset shadow and the reflected light along the bottom of the well.
+        depthPaint.shader = LinearGradient(
+            0f, cy - dp(11f), 0f, cy + dp(11f),
+            intArrayOf(0x36000000, 0x08000000, 0x00000000, 0x26FFFFFF),
+            floatArrayOf(0f, 0.18f, 0.72f, 1f), Shader.TileMode.CLAMP
+        )
+        rimPaint.strokeWidth = dp(0.7f)
+        rimPaint.shader = LinearGradient(
+            0f, cy - dp(13.2f), 0f, cy + dp(13.2f),
+            intArrayOf(0xA0FFFFFF.toInt(), 0x10FFFFFF, 0x08FFFFFF, 0x52FFFFFF),
+            floatArrayOf(0f, 0.32f, 0.72f, 1f), Shader.TileMode.CLAMP
+        )
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val d = resources.displayMetrics.density
         val p = GlassConfig.palette
         val cy = height * 0.5f
-        val boxHalf = dp(11.5f)        // 23dp recessed box (`Checkbox.tsx` `md = 22px`)
+        val boxHalf = dp(11f)
         val capBaseHalf = boxHalf * 1.20f // `CAP = 1.2` overhanging clear glass cap!
         val cx = dp(8f) + dp(17f)
         val pr = pressSpring.x.coerceIn(-0.10f, 1.18f)
         val swell = 1f + pr * 0.18f    // `swell = 1.18`
         val ck = checkSpring.x.coerceIn(0f, 1f)
+        // Let the accent establish contrast before tracing the mark.
+        val mark = ((ck - 0.18f) / 0.82f).coerceIn(0f, 1f)
         val boxR = if (circular) boxHalf else boxHalf * 0.60f
         val capR = if (circular) capBaseHalf else capBaseHalf * 0.60f
 
@@ -221,15 +246,13 @@ class GlassCheckbox @JvmOverloads constructor(
             if (ck > 0.01f) {
                 fillPaint.color = withAlpha(accentColor, ck)
                 target.drawRoundRect(boxRect, boxR, boxR, fillPaint)
+            }
+            depthPaint.alpha = (255f - 145f * ck).toInt()
+            target.drawRoundRect(boxRect, boxR, boxR, depthPaint)
+            if (mark > 0f) {
                 GlassIcons.draw(
-                    target,
-                    GlassIconType.CHECK,
-                    cx,
-                    cy,
-                    boxHalf * 1.32f,
-                    withAlpha(Color.WHITE, ck),
-                    dp(2.35f),
-                    ck
+                    target, GlassIconType.CHECK, cx, cy, dp(18f),
+                    withAlpha(Color.WHITE, (mark * 5f).coerceAtMost(1f)), dp(2.2f), mark
                 )
             }
         }
@@ -284,8 +307,8 @@ class GlassCheckbox @JvmOverloads constructor(
                 surface = GlassSurface.CLEAR,
                 optics = GlassOptics.CLEAR.copy(
                     bevelDp = 8f + 3f * pc,
-                    refractionDp = 2.4f + 4.2f * pc,
-                    magnification = 0.03f + 0.05f * pc,
+                    refractionDp = 2.75f + 2.25f * pc,
+                    magnification = 0.035f + 0.045f * pc,
                     dispersion = 0.10f + 0.10f * pc,
                     frostAmount = 0f,
                     blurPx = 0f
@@ -301,10 +324,14 @@ class GlassCheckbox @JvmOverloads constructor(
             capShader
         )
 
-        // API 26–32 fallback ensures checkmark remains visible over translucent cap
-        if (!renderer.isUsingAgsl && ck > 0.02f) {
-            GlassIcons.draw(canvas, GlassIconType.CHECK, cx, cy, boxHalf * 1.32f * swell, withAlpha(Color.WHITE, ck), dp(2.35f), ck)
-        }
+        // Keep the mark below the lens on both rendering paths.
+        canvas.save()
+        canvas.scale(swell, swell, cx, cy)
+        val edge = capBaseHalf - rimPaint.strokeWidth * 0.5f
+        boxRect.set(cx - edge, cy - edge, cx + edge, cy + edge)
+        rimPaint.alpha = (120f + 70f * pc).toInt()
+        canvas.drawRoundRect(boxRect, capR, capR, rimPaint)
+        canvas.restore()
 
         // 3. Label
         if (label.isNotEmpty()) {
