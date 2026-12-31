@@ -94,6 +94,8 @@ internal class GlassPopupOverlay(
 
     private var openBelow = true
     private var previousFocusRef: WeakReference<View>? = null
+    private var modalBackdropRef: WeakReference<GlassBackdropLayout>? = null
+    private var modalFreezeActive = false
     private var backCallback: Any? = null
     private var backRegistered = false
 
@@ -167,6 +169,12 @@ internal class GlassPopupOverlay(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val backdrop = GlassBackdropLayout.findNearest(anchorView) ?: GlassBackdropLayout.findNearest(this)
+        if (backdrop != null && !modalFreezeActive) {
+            backdrop.enterModalOverlay()
+            modalBackdropRef = WeakReference(backdrop)
+            modalFreezeActive = true
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -174,6 +182,11 @@ internal class GlassPopupOverlay(
         ticker.stop()
         unregisterBackCallback()
         restoreAnchorState(triggerReveal = false)
+        if (modalFreezeActive) {
+            modalFreezeActive = false
+            modalBackdropRef?.get()?.exitModalOverlay()
+            modalBackdropRef = null
+        }
         super.onDetachedFromWindow()
     }
 
@@ -181,8 +194,6 @@ internal class GlassPopupOverlay(
         val activity = findActivity(anchorView.context)
         val root = activity?.findViewById<ViewGroup>(android.R.id.content) ?: (anchorView.rootView as? ViewGroup) ?: return
         previousFocusRef = WeakReference(activity?.currentFocus)
-        // Refresh overlay backdrop ONCE before opening so frosted glass matches current scrolled list!
-        GlassBackdropLayout.findNearest(anchorView)?.refreshFloatingBackdrops()
         root.addView(this, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         registerBackCallback(activity)
         requestFocus()

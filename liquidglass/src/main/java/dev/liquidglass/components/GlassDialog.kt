@@ -188,6 +188,8 @@ internal class GlassDialogOverlay(
     private val renderer = GlassRenderer()
     private val paneDrawParams = MutableGlassDrawParams()
     private val scrimPaint = Paint()
+    private val paneShadowPadPx = dpPx(72f)
+    private lateinit var paneBackdropView: View
     private val paneContainer: BoundedDialogPane
     private val openSpring = SpringState(0f, 0f)
     private val openParams = SpringParams(omega = 16f, zeta = 0.60f)
@@ -199,11 +201,18 @@ internal class GlassDialogOverlay(
     private var insetTopPx = 0
     private var insetBottomPx = 0
     private var previousFocusRef: WeakReference<View>? = null
+    private var modalBackdropRef: WeakReference<GlassBackdropLayout>? = null
+    private var modalFreezeActive = false
     private var backCallback: Any? = null
     private var backRegistered = false
 
     private val ticker: GlassChoreographerTicker
-    private val themeListener: () -> Unit = { invalidate() }
+    private val themeListener: () -> Unit = {
+        if (::paneBackdropView.isInitialized) {
+            paneBackdropView.invalidate()
+        }
+        invalidate()
+    }
 
     init {
         setWillNotDraw(false)
@@ -213,6 +222,61 @@ internal class GlassDialogOverlay(
         isFocusableInTouchMode = true
         descendantFocusability = FOCUS_AFTER_DESCENDANTS
         val p = GlassConfig.palette
+
+        paneBackdropView = object : View(context) {
+            init {
+                isClickable = false
+                isFocusable = false
+                alpha = 0f
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                val pad = paneShadowPadPx.toFloat()
+                val pw = width - pad * 2f
+                val ph = height - pad * 2f
+                if (pw <= 1f || ph <= 1f) return
+                val p = GlassConfig.palette
+                val d = resources.displayMetrics.density
+                val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+                    GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+                } else {
+                    null
+                }
+                // Uses FAST_FROSTED_AGSL automatically (`squircle = false`, `frostAmount >= 0.85f`),
+                // rendered ONCE into a hardware FBO texture so scrolling forms inside the dialog
+                // composite at 120Hz with zero per-frame shader re-execution!
+                paneDrawParams.viewWidth = width.toFloat()
+                paneDrawParams.viewHeight = height.toFloat()
+                paneDrawParams.centerX = width * 0.5f
+                paneDrawParams.centerY = height * 0.5f
+                paneDrawParams.halfW = pw * 0.5f
+                paneDrawParams.halfH = ph * 0.5f
+                paneDrawParams.stretchX = 1f
+                paneDrawParams.stretchY = 1f
+                paneDrawParams.cornerRadius = dp(38f)
+                paneDrawParams.density = d
+                paneDrawParams.surface = GlassSurface.FROSTED
+                paneDrawParams.material = GlassMaterial.CLEAR
+                paneDrawParams.tintColor = Color.TRANSPARENT
+                paneDrawParams.tintMix = 0f
+                paneDrawParams.setOptics(GlassOptics.FROSTED)
+                paneDrawParams.bevelDp = 16f
+                paneDrawParams.refractionDp = 6f
+                paneDrawParams.frostAmount = 0.94f
+                paneDrawParams.palette = p
+                paneDrawParams.pointerStrength = 0f
+                paneDrawParams.lightMix = 0f
+                paneDrawParams.shadowOffset = 14f
+                paneDrawParams.shadowSoft = 24f
+                paneDrawParams.shadowOpacity = if (p.isDark) 0.26f else 0.16f
+                paneDrawParams.backFallbackColor = null
+                paneDrawParams.frostCover = 0f
+                paneDrawParams.floating = false
+                paneDrawParams.squircle = false
+                renderer.drawLens(canvas, paneDrawParams, pair)
+            }
+        }
+        addView(paneBackdropView, LayoutParams(0, 0, Gravity.CENTER))
 
         val requestedContentHeight = customContent?.layoutParams?.height?.takeIf { it > 0 } ?: 0
         paneContainer = BoundedDialogPane(context, customContent, requestedContentHeight).apply {
@@ -302,11 +366,15 @@ internal class GlassDialogOverlay(
                 GlassConfig.isReducedMotion()
             )
             val t = openSpring.x
+            val tc = t.coerceIn(0f, 1f)
             // Exact `glass-dialog.tsx:108`: center scale from `0.92` on open (`0.97` on close), zero Y translation!
-            val scale = if (closing) (0.97f + 0.03f * t.coerceIn(0f, 1f)) else (0.92f + 0.08f * t)
+            val scale = if (closing) (0.97f + 0.03f * tc) else (0.92f + 0.08f * t)
+            paneBackdropView.scaleX = scale
+            paneBackdropView.scaleY = scale
+            paneBackdropView.alpha = tc
             paneContainer.scaleX = scale
             paneContainer.scaleY = scale
-            paneContainer.alpha = if (closing) t.coerceIn(0f, 1f) else (t / 0.45f).coerceIn(0f, 1f)
+            paneContainer.alpha = if (closing) tc else (t / 0.45f).coerceIn(0f, 1f)
             invalidate()
             if (!moving && closing && !removed) {
                 removed = true
@@ -346,9 +414,30 @@ internal class GlassDialogOverlay(
         paneContainer.maxPaneHeightPx = maxPaneH
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val pw = paneContainer.measuredWidth
+        val ph = paneContainer.measuredHeight
+        if (pw > 0 && ph > 0) {
+            val pad2 = paneShadowPadPx * 2
+            paneBackdropView.measure(
+                MeasureSpec.makeMeasureSpec(pw + pad2, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(ph + pad2, MeasureSpec.EXACTLY)
+            )
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         updateSafeViewportBounds()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (paneBackdropView.width > 0 && paneBackdropView.height > 0) {
+            paneBackdropView.pivotX = paneBackdropView.width * 0.5f
+            paneBackdropView.pivotY = paneBackdropView.height * 0.5f
+        }
     }
 
     private fun buildCapsuleAction(
@@ -392,6 +481,15 @@ internal class GlassDialogOverlay(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         GlassConfig.addThemeListener(themeListener)
+        val backdrop = GlassBackdropLayout.findNearest(this)
+        if (backdrop != null && !modalFreezeActive) {
+            backdrop.enterModalOverlay()
+            modalBackdropRef = WeakReference(backdrop)
+            modalFreezeActive = true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            paneBackdropView.setLayerType(LAYER_TYPE_HARDWARE, null)
+        }
         ViewCompat.getRootWindowInsets(this)?.let { insets ->
             val barsAndIme = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
@@ -407,6 +505,14 @@ internal class GlassDialogOverlay(
         GlassConfig.removeThemeListener(themeListener)
         ticker.stop()
         unregisterBackCallback()
+        if (paneBackdropView.layerType != LAYER_TYPE_NONE) {
+            paneBackdropView.setLayerType(LAYER_TYPE_NONE, null)
+        }
+        if (modalFreezeActive) {
+            modalFreezeActive = false
+            modalBackdropRef?.get()?.exitModalOverlay()
+            modalBackdropRef = null
+        }
         super.onDetachedFromWindow()
     }
 
@@ -502,56 +608,11 @@ internal class GlassDialogOverlay(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val t = openSpring.x.coerceIn(0f, 1.12f)
-        val tc = t.coerceIn(0f, 1f)
-        val p = GlassConfig.palette
-        val d = resources.displayMetrics.density
-
-        // Exact `DIM = 0.30` page scrim (`glass-dialog.tsx:96`)
+        val tc = openSpring.x.coerceIn(0f, 1f)
+        // Exact `DIM = 0.30` page scrim (`glass-dialog.tsx:96`); frosted glass pane itself is drawn
+        // by the hardware-cached `paneBackdropView` child so inner scrolling stays 120Hz.
         scrimPaint.color = Color.argb((77f * tc).toInt().coerceIn(0, 120), 0, 0, 0)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
-
-        if (paneContainer.width > 0 && paneContainer.height > 0 && tc > 0.02f) {
-            val scale = if (closing) (0.97f + 0.03f * tc) else (0.92f + 0.08f * t)
-            val cx = (paneContainer.left + paneContainer.right) * 0.5f
-            val cy = (paneContainer.top + paneContainer.bottom) * 0.5f
-            val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
-                GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-            } else {
-                null
-            }
-
-            // Uses FAST_FROSTED_AGSL automatically (`squircle = false`, `frostAmount >= 0.85f`)
-            paneDrawParams.viewWidth = width.toFloat()
-            paneDrawParams.viewHeight = height.toFloat()
-            paneDrawParams.centerX = cx
-            paneDrawParams.centerY = cy
-            paneDrawParams.halfW = paneContainer.width * 0.5f
-            paneDrawParams.halfH = paneContainer.height * 0.5f
-            paneDrawParams.stretchX = scale
-            paneDrawParams.stretchY = scale
-            paneDrawParams.cornerRadius = dp(38f)
-            paneDrawParams.density = d
-            paneDrawParams.surface = GlassSurface.FROSTED
-            paneDrawParams.material = GlassMaterial.CLEAR
-            paneDrawParams.tintColor = Color.TRANSPARENT
-            paneDrawParams.tintMix = 0f
-            paneDrawParams.setOptics(GlassOptics.FROSTED)
-            paneDrawParams.bevelDp = 16f
-            paneDrawParams.refractionDp = 6f
-            paneDrawParams.frostAmount = 0.94f
-            paneDrawParams.palette = p
-            paneDrawParams.pointerStrength = 0f
-            paneDrawParams.lightMix = 0f
-            paneDrawParams.shadowOffset = 14f
-            paneDrawParams.shadowSoft = 24f
-            paneDrawParams.shadowOpacity = (if (p.isDark) 0.26f else 0.16f) * tc
-            paneDrawParams.backFallbackColor = null
-            paneDrawParams.frostCover = 0f
-            paneDrawParams.floating = false
-            paneDrawParams.squircle = false
-            renderer.drawLens(canvas, paneDrawParams, pair)
-        }
     }
 
     companion object {

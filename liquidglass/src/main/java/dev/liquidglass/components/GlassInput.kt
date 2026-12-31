@@ -351,7 +351,12 @@ class GlassInput @JvmOverloads constructor(
             null
         }
         val effectiveSurface = surface
-        val useFastRestPath = !animating && (effectiveSurface == GlassSurface.FROSTED || effectiveSurface == GlassSurface.HYBRID)
+        val useFastRestPath = !animating && (
+            dropSpring.x <= 0.01f ||
+                dropSpring.x >= 0.99f ||
+                effectiveSurface == GlassSurface.FROSTED ||
+                effectiveSurface == GlassSurface.HYBRID
+        )
         if (useFastRestPath) {
             fun drawRestCapsule(cx: Float, cy: Float, hx: Float, hy: Float, rad: Float) {
                 if (hx <= 0.5f || hy <= 0.5f) return

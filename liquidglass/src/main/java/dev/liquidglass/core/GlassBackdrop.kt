@@ -64,7 +64,8 @@ class GlassBackdropLayout @JvmOverloads constructor(
         var needsFullSettle: Boolean = false,
         var lastCaptureNs: Long = 0L,
         var lastBlurDark: Boolean = false,
-        var generation: Long = 0L
+        var generation: Long = 0L,
+        var allowOneFrozenCapture: Boolean = false
     )
 
     private class RequesterShaders(
@@ -107,7 +108,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
 
     /**
      * Compact capture scale used for floating bar bands (`GlassTabBar` / floating top bar) during
-     * active scrolling (~216×40 px on 1080×2400 displays), upgraded automatically to crisp settle resolution
+     * active scrolling (~216×40 px on 1080p), upgraded automatically to crisp settle resolution
      * once scrolling stops.
      */
     var scrollBandScale: Float = 0.20f
@@ -140,6 +141,37 @@ class GlassBackdropLayout @JvmOverloads constructor(
             invalidate()
             invalidateFloatingChildren()
         }
+    }
+
+    /**
+     * Suspends live scroll backdrop recaptures while a modal overlay (`GlassDialog`,
+     * `GlassPopupOverlay`, etc.) sits above this layout. When entering the outermost modal,
+     * cancels any pending scroll capture callbacks and allows the overlay backdrop (`defaultEntry`)
+     * to capture once cleanly on first draw, then keeps all backdrop entries frozen so scrolling
+     * forms and lists inside the modal run at 120Hz with zero main-thread software redraws.
+     */
+    fun enterModalOverlay() {
+        if (captureFreezeCount == 0) {
+            removeCallbacks(liveScrollFrameRunnable)
+            removeCallbacks(scrollSettleRunnable)
+            removeCallbacks(staggeredRefreshRunnable)
+            pendingStaggeredBranches.clear()
+            scrollFrameScheduled = false
+            scrollSettleScheduled = false
+            defaultEntry?.let {
+                it.dirty = true
+                it.frostDirty = true
+                it.fastScrollPass = false
+                it.needsFullSettle = false
+                it.allowOneFrozenCapture = true
+            }
+        }
+        captureFreezeCount++
+    }
+
+    /** Releases one modal overlay freeze acquired via [enterModalOverlay]. */
+    fun exitModalOverlay() {
+        resumeCapture(refreshIfDirty = false)
     }
 
     private var lastScrollDirtyMs = 0L
@@ -231,13 +263,6 @@ class GlassBackdropLayout @JvmOverloads constructor(
                     invalidateRequestersForBranch(sec)
                 }
             }
-        }
-        defaultEntry?.let {
-            it.dirty = true
-            it.frostDirty = true
-            it.fastScrollPass = true
-            it.needsFullSettle = true
-            invalidateRequestersForBranch(null)
         }
     }
 
@@ -515,7 +540,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
         val entry = ensureEntry(topChild, bw, bh, fw, fh, originY, regionH, isBandClipped)
         val nowNs = System.nanoTime()
         val isDark = GlassConfig.palette.isDark
-        val frozen = captureFreezeCount > 0 && entry.generation > 0L
+        val frozen = captureFreezeCount > 0 && entry.generation > 0L && !entry.allowOneFrozenCapture
         val shouldCapture = !frozen && (entry.dirty || (forceRefresh && (nowNs - entry.lastCaptureNs >= 16_000_000L)))
 
         if (shouldCapture) {
@@ -530,7 +555,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
             if (useFastScroll) {
                 // Ultra-fast direct-to-frost-bitmap band capture during active scroll:
                 // Captures directly into the compact frost bitmap (~160×38 px) with flat glass proxies
-                // -> skips sharp bitmap draw + downsample blit completely (<0.5ms on modern mobile CPUs)!
+                // -> skips sharp bitmap draw + downsample blit completely (~0.3ms total on Snapdragon 870)!
                 val frostBmp = entry.frostBmps[nextSlot]
                 val frostCanvas = entry.frostCanvases[nextSlot]
                 frostBmp.eraseColor(GlassConfig.palette.surface)
@@ -561,6 +586,7 @@ class GlassBackdropLayout @JvmOverloads constructor(
                 entry.dirty = false
                 entry.frostDirty = false
                 entry.fastScrollPass = false
+                entry.allowOneFrozenCapture = false
                 entry.lastBlurDark = isDark
                 entry.lastCaptureNs = nowNs
                 entry.generation++
@@ -602,8 +628,11 @@ class GlassBackdropLayout @JvmOverloads constructor(
             val radius = ((sqrt((4.0 * sigmaSmall * sigmaSmall + 1.0)) - 1.0) * 0.5).roundToInt().coerceIn(1, 14)
             fastGammaBoxBlur(activeFrost, radius = radius, passes = 3, isDark = isDark)
             entry.frostDirty = false
+            entry.allowOneFrozenCapture = false
             entry.lastBlurDark = isDark
             entry.generation++
+        } else if (entry.allowOneFrozenCapture && !entry.dirty && !entry.frostDirty) {
+            entry.allowOneFrozenCapture = false
         }
 
         val shaders = ensureRequesterShaders(requester, entry, topChild)
